@@ -6,7 +6,7 @@
 |---|---|---|
 | Minal Patil | via GitHub | [minal-gridx](https://github.com/minal-gridx) |
 
-**Status:** plan written 15 December 2026, build not started.
+**Status:** plan written 15 December 2026, build in progress (see section 9).
 **Spec:** `Project_03_FinServ_Fraud_AML_KYC_Investigator.docx`, with the Participant Helper Guide and the AI Guardrails resource list.
 
 > For Claude Code: run this plan with superpowers:executing-plans or superpowers:subagent-driven-development. Read the spec first.
@@ -53,13 +53,16 @@ Nobody writes feature code until these are merged. They let all four of us work 
 
 ```python
 # app/contracts.py  (Member 1)
-class LLMResult(BaseModel):
+class Contract(BaseModel):     # rejects unknown fields, re-checks values on assignment
+    model_config = ConfigDict(extra="forbid", validate_assignment=True)
+
+class LLMResult(Contract):
     provider: Literal["claude", "ollama_fallback"]
     model: str
     text: str
     fallback_reason: str | None = None
 
-class TxnEvidence(BaseModel):
+class TxnEvidence(Contract):
     txn_id: str
     timestamp: datetime
     account_id: str
@@ -68,12 +71,12 @@ class TxnEvidence(BaseModel):
     currency: str
     typology: Literal["structuring", "velocity", "mule", "round_trip"]
 
-class SanctionsMatch(BaseModel):
+class SanctionsMatch(Contract):
     counterparty: str
     listed_name: str
     score: float                # 0 to 100
 
-class SARDraft(BaseModel):
+class SARDraft(Contract):
     who: str
     what: str
     when: str
@@ -81,7 +84,7 @@ class SARDraft(BaseModel):
     why: str
     cited_txn_ids: list[str]
 
-class InvestigationResult(BaseModel):
+class InvestigationResult(Contract):
     case_id: str
     account_id: str
     investigator_id: str
@@ -136,15 +139,17 @@ Every pull request needs passing tests, the guardrail check and one peer review.
 
 ### Task 1: Repo, rules and contracts
 
-**Files:** create `CLAUDE.md`, `requirements.txt`, `.gitignore`, `.env.example`, `app/contracts.py`, `tests/test_contracts.py`
+**Files:** create `CLAUDE.md`, `requirements.txt`, `.gitignore`, `.env.example`, `pytest.ini`, `app/contracts.py`, `tests/test_contracts.py`
 
-- [ ] Write `tests/test_contracts.py` and see it fail:
+- [x] Write `tests/test_contracts.py` and see it fail:
   - `test_hitl_cannot_be_disabled`: building `InvestigationResult` with `requires_compliance_hitl=False` raises `ValidationError`.
   - `test_ai_label_cannot_be_removed`: the same for `ai_generated=False`.
   - `test_amount_is_exact`: `TxnEvidence(amount="9800.10")` gives `Decimal("9800.10")`.
-- [ ] Write `app/contracts.py` from section 4. Run `pytest tests/test_contracts.py -v` and expect 3 passed.
-- [ ] Write `CLAUDE.md` with the spec's four rules word for word, followed by section 6.
-- [ ] Write `.env.example` with names only: `ANTHROPIC_API_KEY`, `CLAUDE_MODEL`, `OLLAMA_BASE_URL`, `OLLAMA_MODEL`. Put `.env` in `.gitignore`.
+  - `test_safety_flags_cannot_be_changed_later`: setting either flag to `False` on an existing result raises `ValidationError`. Added during the build, because the first version allowed it.
+  - `test_unknown_fields_are_rejected`: a field outside the contract raises `ValidationError`.
+- [x] Write `app/contracts.py` from section 4. Run `pytest tests/test_contracts.py -v` and expect 6 passed.
+- [x] Write `CLAUDE.md` with the spec's four rules word for word, followed by section 6.
+- [x] Write `.env.example` with no secrets: `ANTHROPIC_API_KEY`, `CLAUDE_MODEL`, `OLLAMA_BASE_URL`, `OLLAMA_MODEL`. Put `.env` in `.gitignore`. Model and address settings carry their defaults; the key is blank.
 - [ ] Commit, open the pull request, and get all three teammates to approve the contracts.
 
 ### Task 2: Claude-to-Ollama router
@@ -266,7 +271,7 @@ Fill this in as each task finishes. Evidence means a test result, a commit or a 
 
 | Task | Planned | Status | Finished | Commit or PR | Evidence |
 |---|---|---|---|---|---|
-| 1. Repo, rules, contracts | Day 1 AM | Not started | | | |
+| 1. Repo, rules, contracts | Day 1 AM | Built, awaiting team approval | | Branch `feat/api-core` | 6 contract tests pass (15 Dec 2026) |
 | 2. Router | Day 1 PM | Not started | | | |
 | 3. Hooks | Day 1 PM | Not started | | | |
 | 4. MCP, skills, subagents | Day 2 AM | Not started | | | |
