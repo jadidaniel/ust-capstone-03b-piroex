@@ -182,7 +182,7 @@ Every pull request needs passing tests, the guardrail check and one peer review.
 
 ### Task 3: Masking and audit hooks
 
-**Files:** create `scripts/mask_pci_pii.py`, `scripts/audit_hook.py`, `.claude/settings.json`, `tests/test_hooks.py`
+**Files:** create `scripts/run_hook.sh`, `scripts/mask_pci_pii.py`, `scripts/audit_hook.py`, `.claude/settings.hooks-off.json`, `tests/test_hooks.py`
 **Uses:** Member 3's `mask_text` and `find_sensitive`
 
 | Event | What the hook does |
@@ -190,19 +190,29 @@ Every pull request needs passing tests, the guardrail check and one peer review.
 | `UserPromptSubmit` | Blocks a prompt with sensitive data. Claude Code cannot rewrite a prompt here |
 | `PreToolUse`, all tools | Blocks a tool call containing sensitive data, except `Write` and `Edit` under `data/` and `tests/`, where the fake card numbers live |
 | `PostToolUse`, all tools | Returns `updatedToolOutput` with every string masked and the result's structure unchanged |
-| `PostToolUse`, all tools | `audit_hook.py` appends time, session, tool and status to `logs/audit.jsonl`, with no content |
+| `PostToolUse` and `PostToolUseFailure`, all tools | `audit_hook.py` appends time, session, tool and status to `logs/audit.jsonl`, with no content |
 
-`UserPromptSubmit` and `PreToolUse` set `"onFailure": "block"`. Without it, a crashed hook lets the call through. `PostToolUse` cannot block this way, so the MCP server must mask its own output too.
+**When a hook breaks:** `run_hook.sh` turns any crash or missing Python into a block. `"onFailure": "block"` also covers timeouts, but only on Claude Code 2.1.295 or later, so everyone should update. If masking fails after a tool has run, the hook hides the whole result.
 
-- [ ] Write tests that run the scripts with JSON on standard input, and see them fail:
+**`@file` mentions skip the hooks,** so the settings deny reading `data/*.csv` and `.env` directly. Use the ledger MCP server to look at ledger data.
+
+**Switching the hooks on:** they are off, because without Member 3's `pii.py` they block everything. Once it is merged, run this, then restart Claude Code:
+
+```bash
+git mv .claude/settings.hooks-off.json .claude/settings.json
+```
+
+- [x] Write tests that run the scripts with JSON on standard input, and see them fail:
   - `test_prompt_with_card_is_blocked`: exit code 2, and the card number is not in the error text.
   - `test_clean_prompt_passes`: exit code 0.
   - `test_tool_output_is_masked`: a nested result has no card number and keeps the same keys.
   - `test_seed_data_write_is_allowed`: a `Write` to `data/aml_transactions.csv` passes.
   - `test_path_escape_is_blocked`: a `Write` to `data/../app/x.py` containing a card number is blocked.
   - `test_bad_json_blocks`: exit code 2.
-- [ ] Write both scripts and `.claude/settings.json`. Run `pytest tests/test_hooks.py -v` and expect all passed.
-- [ ] In Claude Code, paste a test card number and confirm the prompt is blocked. Commit.
+  - Added during the build: missing Python, a broken script and missing masking code all block, and the audit log has no content.
+- [x] Write the scripts and settings. Run `pytest tests/test_hooks.py -v` and expect all passed.
+- [x] In Claude Code, with a stand-in masker, confirm that a card number is blocked in a prompt and masked in a tool result. Commit.
+- [ ] After `pii.py` is merged: switch the hooks on and repeat that check with the real masker.
 
 ### Task 4: MCP servers, skills, subagents and command
 
@@ -263,6 +273,7 @@ Every pull request needs passing tests, the guardrail check and one peer review.
 |---|---|
 | A teammate's code arrives late | Build against the section 4 contracts with fakes, and swap at 14:00 |
 | Masking is not ready on Day 1 | Hooks and router refuse everything until it is, so ask Member 3 to deliver `pii.py` first |
+| A failed command can show Claude unmasked data, because Claude Code does not let hooks change error output | Use synthetic data only, and have the MCP server mask its errors too |
 | Ollama is too slow on a laptop | Download `llama3.1:8b` (about 5 GB) before Day 1 and time it |
 | Docker is missing on my Mac | Member 4 tests containers, or I install Docker Desktop before Day 2 |
 | The trainer insists on the old model | Change `CLAUDE_MODEL`. Amazon Bedrock still serves it, but that needs a different client |
@@ -275,7 +286,7 @@ Fill this in as each task finishes. Evidence means a test result, a commit or a 
 |---|---|---|---|---|---|
 | 1. Repo, rules, contracts | Day 1 AM | Built, awaiting team approval | | Branch `feat/api-core` | 6 contract tests pass (15 Dec 2026) |
 | 2. Router | Day 1 PM | Built, live check pending | | Branch `feat/api-core` | 29 router tests pass (15 Dec 2026). Live check needs an API key and `llama3.1:8b` |
-| 3. Hooks | Day 1 PM | Not started | | | |
+| 3. Hooks | Day 1 PM | Built, switched off until `pii.py` is merged | | Branch `feat/api-core` | 27 hook tests pass. Checked in Claude Code 2.1.212 and 2.1.345 with a stand-in masker (15 Dec 2026) |
 | 4. MCP, skills, subagents | Day 2 AM | Not started | | | |
 | 5. API and approval | Day 2 AM | Not started | | | |
 | 6. Release gate and demo | Day 2 PM | Not started | | | |
