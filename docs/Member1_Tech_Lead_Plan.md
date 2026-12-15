@@ -162,11 +162,12 @@ Every pull request needs passing tests, the guardrail check and one peer review.
 | Claude timeout and retries | 30 seconds, 1 SDK retry |
 | Claude effort | `output_config={"effort": "low"}`; no `temperature` |
 | Ollama timeout | 120 seconds, because the spec's 30 is tight for an 8B model on a laptop |
-| Falls back to Ollama on | any Claude API or connection error, a refusal, or a reply cut off at the token limit |
-| Circuit breaker | opens after 3 failures in a row (429, 5xx, timeout), skips Claude for 60 seconds, then tries once |
-| `fallback_reason` | error class and status code only, such as `RateLimitError:429` |
+| Falls back to Ollama on | any Claude API or connection error, a missing key, a refusal, an empty reply, or a reply cut off at the token limit |
+| Circuit breaker | opens after 3 failures in a row (429, 5xx, timeout or no connection), skips Claude for 60 seconds, then tries once |
+| Ollama context window | 16,384 tokens, because Ollama silently drops the start of a longer prompt |
+| `fallback_reason` | error class and status code only, such as `RateLimitError:429`, or a fixed word such as `circuit_open` |
 
-- [ ] Write the tests with a fake Claude client and a fake Ollama, and see them fail:
+- [x] Write the tests with a fake Claude client and a fake Ollama, and see them fail:
   - `test_claude_answers_first`: provider is `claude`.
   - `test_thinking_block_is_skipped`: a reply of thinking then text returns the text.
   - `test_falls_back`, for 429, 500, timeout, 401, refusal and cut-off reply: provider is `ollama_fallback`.
@@ -174,9 +175,10 @@ Every pull request needs passing tests, the guardrail check and one peer review.
   - `test_unmasked_prompt_is_refused`: a prompt containing `4111 1111 1111 1111` raises `UnmaskedDataError`, and neither provider is called.
   - `test_reason_has_no_prompt_text`: an error that echoes the prompt does not reach `fallback_reason`.
   - `test_both_down`: raises `LLMUnavailableError`.
-- [ ] Write `app/llm_router.py`. Run `pytest tests/test_llm_router.py -v` and expect all passed.
+  - `test_missing_key_falls_back` and `test_missing_masking_code_refuses_everything`: added during the build.
+- [x] Write `app/llm_router.py`. Run `pytest tests/test_llm_router.py -v` and expect all passed.
 - [ ] Live check: one call with a real key, then one with Claude's address set to an unreachable host. Record both providers in section 9.
-- [ ] Commit.
+- [x] Commit.
 
 ### Task 3: Masking and audit hooks
 
@@ -272,7 +274,7 @@ Fill this in as each task finishes. Evidence means a test result, a commit or a 
 | Task | Planned | Status | Finished | Commit or PR | Evidence |
 |---|---|---|---|---|---|
 | 1. Repo, rules, contracts | Day 1 AM | Built, awaiting team approval | | Branch `feat/api-core` | 6 contract tests pass (15 Dec 2026) |
-| 2. Router | Day 1 PM | Not started | | | |
+| 2. Router | Day 1 PM | Built, live check pending | | Branch `feat/api-core` | 29 router tests pass (15 Dec 2026). Live check needs an API key and `llama3.1:8b` |
 | 3. Hooks | Day 1 PM | Not started | | | |
 | 4. MCP, skills, subagents | Day 2 AM | Not started | | | |
 | 5. API and approval | Day 2 AM | Not started | | | |
