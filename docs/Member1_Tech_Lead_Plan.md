@@ -29,7 +29,7 @@ Rows marked † are files the spec needs but assigns to nobody. The owner shown 
 
 | Member | Branch | Owns |
 |---|---|---|
-| **1: Tech Lead (me)** | `feat/api-core` | `CLAUDE.md`, `.claude/`, `app/llm_router.py`, `app/contracts.py`†, `app/main.py`†, `.mcp.json`†, `scripts/`†, `requirements.txt`† |
+| **1: Tech Lead (me)** | `feat/api-core` | `CLAUDE.md`, `.claude/`, `app/llm_router.py`, `app/contracts.py`†, `app/main.py`†, `app/case_store.py`†, `.mcp.json`†, `scripts/`†, `requirements.txt`† |
 | 2: Data & AML agents | `feat/agents-data`† | `app/agents/` (includes the LangGraph flow), `data/` |
 | 3: FinCrime guardrails | `feat/guardrails-mcp` | `app/guardrails/`, `policies/`, `mcp_servers/`† |
 | 4: UI & DevOps | `feat/ui-eval`, `feat/infra-deploy` | `ui/`, `tests/`, Docker and compose files |
@@ -84,6 +84,12 @@ class SARDraft(Contract):
     why: str
     cited_txn_ids: list[str]
 
+class Decision(Contract):
+    decision: Literal["approved", "rejected"]
+    reason: str
+    decided_by: str
+    decided_at: datetime
+
 class InvestigationResult(Contract):
     case_id: str
     account_id: str
@@ -93,6 +99,7 @@ class InvestigationResult(Contract):
     draft: SARDraft | None      # None when there is nothing suspicious
     llm: LLMResult | None
     status: Literal["no_findings", "pending_review", "approved", "rejected"]
+    decision: Decision | None = None  # set by the API when a compliance officer decides
     requires_compliance_hitl: Literal[True] = True
     ai_generated: Literal[True] = True
 ```
@@ -116,6 +123,12 @@ The MCP server lives at `mcp_servers/ledger_db.py`. Every tool takes `account_id
 Two notes for Member 3. In the pinned `mcp` 2.3.0, `FastMCP` is now `MCPServer`, imported from `mcp.server.mcpserver`. The file `data/aml_rules/sar_guidelines.md` must keep that name.
 
 **To decide as a team:** `SanctionsMatch` does not say whether a match came from the OFAC or the PEP list, and the trial investigation flagged this as missing. I suggest adding a `list_type` field.
+
+**What the API expects from Members 2 and 3:**
+
+- `current_user` gets the whole header, such as `Bearer abc`, and raises `NotAuthenticatedError` if the token is missing, wrong or expired. `role` is `investigator` or `compliance_officer`.
+- `run_investigation` gives every case a new `case_id` and returns it as `no_findings` or `pending_review`, never already decided. It raises `AccountNotFoundError` for an unknown account and lets `LLMUnavailableError` through. All text in the result is already masked.
+- Both exceptions are in `app/contracts.py`.
 
 | API endpoint | Who may call it |
 |---|---|
@@ -255,19 +268,23 @@ Windows teammates set `AML_PYTHON=.venv/Scripts/python.exe`, because `.mcp.json`
 
 ### Task 5: API and human approval
 
-**Files:** create `app/main.py`, `tests/test_api.py`
+**Files:** create `app/main.py`, `app/case_store.py`, `tests/test_api.py`
 **Uses:** `run_investigation`, `current_user`, and the contracts
 
-- [ ] Write the tests with fake versions of Member 2's and Member 3's functions, and see them fail:
+Cases are kept in a small SQLite file, `var/cases.db`, so a decision survives a restart. `CASE_DB_PATH` moves it. Git ignores the folder.
+
+- [x] Write the tests with fake versions of Member 2's and Member 3's functions, and see them fail:
   - `test_no_token_is_401`.
   - `test_other_account_is_403`: an investigator without access to the account.
   - `test_unknown_account_is_404`.
   - `test_investigator_cannot_approve`: 403.
   - `test_cannot_approve_own_case`: 403, even with the compliance role.
-  - `test_reject_needs_reason`: an empty reason gives 422.
+  - `test_decision_needs_reason`: an empty reason gives 422, for approvals as well as rejections.
   - `test_second_decision_is_409`: a decided case cannot be changed.
   - `test_both_models_down_is_503`: the message is plain and contains no case data.
-- [ ] Write `app/main.py` with the five endpoints. Run `pytest tests/test_api.py -v` and expect all passed.
+  - Added during the build: two officers deciding at once have one winner, an investigator gets the same 404 for someone else's case as for a missing one, agents cannot return a decided case, and validation errors do not repeat the input.
+- [x] Write `app/main.py` with the five endpoints. Run `pytest tests/test_api.py -v` and expect all passed.
+- [x] Run the live server with stand-ins, including a restart between opening and deciding a case.
 - [ ] Replace the fakes with the merged code and run one case through Member 4's screen. Commit.
 
 ### Task 6: Release gate and demo
@@ -304,7 +321,7 @@ Fill this in as each task finishes. Evidence means a test result, a commit or a 
 | 2. Router | Day 1 PM | Built, live check pending | | Branch `feat/api-core` | 29 router tests pass (15 Dec 2026). Live check needs an API key and `llama3.1:8b` |
 | 3. Hooks | Day 1 PM | Built, switched off until `pii.py` is merged | | Branch `feat/api-core` | 27 hook tests pass. Checked in Claude Code 2.1.212 and 2.1.345 with a stand-in masker (15 Dec 2026) |
 | 4. MCP, skills, subagents | Day 2 AM | Built, real ledger run pending | | Branch `feat/api-core` | 8 config tests pass. Trial runs with a stand-in ledger: 4 of 4 deposits cited, no invented IDs, no SAR for the ordinary account (15 Dec 2026) |
-| 5. API and approval | Day 2 AM | Not started | | | |
+| 5. API and approval | Day 2 AM | Built, waiting for Members 2, 3 and 4 | | Branch `feat/api-core` | 41 API tests pass. Live server run with stand-ins (15 Dec 2026) |
 | 6. Release gate and demo | Day 2 PM | Not started | | | |
 
 ## 10. Done means
