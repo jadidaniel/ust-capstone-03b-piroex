@@ -74,7 +74,7 @@ class TxnEvidence(Contract):
 class SanctionsMatch(Contract):
     counterparty: str
     listed_name: str
-    score: float                # 0 to 100
+    score: float = Field(ge=0, le=100)
 
 class SARDraft(Contract):
     who: str
@@ -120,14 +120,30 @@ The MCP server lives at `mcp_servers/ledger_db.py`. Every tool takes `account_id
 | `run_typology_checks` | `typology`, `score` (0 to 100), `reason`, `evidence` (a list of `TxnEvidence`) |
 | `screen_counterparties` | the `SanctionsMatch` fields |
 
-Two notes for Member 3. In the pinned `mcp` 2.3.0, `FastMCP` is now `MCPServer`, imported from `mcp.server.mcpserver`. The file `data/aml_rules/sar_guidelines.md` must keep that name.
+Every tool returns an error, not an empty list, for an account that does not exist. Otherwise a mistyped ID looks like a clean account.
 
-**To decide as a team:** `SanctionsMatch` does not say whether a match came from the OFAC or the PEP list, and the trial investigation flagged this as missing. I suggest adding a `list_type` field.
+**Member 2:** the file `data/aml_rules/sar_guidelines.md` must keep that name.
+
+**Member 3:**
+
+- In the pinned `mcp` 2.3.0, `FastMCP` is now `MCPServer`, imported from `mcp.server.mcpserver`.
+- Build `pii.py` from Presidio's pattern recognizers, such as `CreditCardRecognizer().analyze(...)`. The default `AnalyzerEngine()` downloads a large language model on first use, which would probably time out inside a hook.
+
+**To decide as a team:**
+
+- The typology `score` and `reason` have no place in `InvestigationResult`, so the compliance officer never sees them. `TxnEvidence` also has no `channel`, which the "Where" section of a SAR needs. I suggest adding all three.
+- `SanctionsMatch` does not say whether a match came from the OFAC or the PEP list, and the trial investigation flagged this as missing. I suggest adding a `list_type` field. Agree this before real cases are stored, because old cases without a new required field can no longer be opened.
 
 **What the API expects from Members 2 and 3:**
 
 - `current_user` gets the whole header, such as `Bearer abc`, and raises `NotAuthenticatedError` if the token is missing, wrong or expired. `role` is `investigator` or `compliance_officer`.
 - `run_investigation` gives every case a new `case_id` and returns it as `no_findings` or `pending_review`, never already decided. It raises `AccountNotFoundError` for an unknown account and lets `LLMUnavailableError` through. All text in the result is already masked.
+- The API refuses a case, with a 500 and nothing saved, if:
+  - the draft names a `TXN-...` ID that is not in `evidence`, including transactions mentioned only as background
+  - there is evidence but `cited_txn_ids` is empty
+  - `no_findings` comes with evidence, sanctions matches or a draft
+  - `pending_review` comes without a draft, or without any evidence or sanctions match
+  - `find_sensitive` finds unmasked data
 - Both exceptions are in `app/contracts.py`.
 
 | API endpoint | Who may call it |
@@ -184,12 +200,12 @@ Every pull request needs passing tests, the guardrail check and one peer review.
 
 | Decision | Value |
 |---|---|
-| Claude timeout and retries | 30 seconds, 1 SDK retry |
+| Claude timeout and retries | 60 seconds, no retry. A full-length draft may not finish in 30, and retrying a slow call would use up the 3-minute target |
 | Claude effort | `output_config={"effort": "low"}`; no `temperature` |
 | Ollama timeout | 120 seconds, because the spec's 30 is tight for an 8B model on a laptop |
 | Falls back to Ollama on | any Claude API or connection error, a missing key, a refusal, an empty reply, or a reply cut off at the token limit |
-| Circuit breaker | opens after 3 failures in a row (429, 5xx, timeout or no connection), skips Claude for 60 seconds, then tries once |
-| Ollama context window | 16,384 tokens, because Ollama silently drops the start of a longer prompt |
+| Circuit breaker | opens after 3 failures in a row (429, 5xx, timeout or no connection), skips Claude for 60 seconds, then tries once. Any other reply, such as a refusal, shows Claude is reachable and closes it |
+| Ollama context window | 16,384 tokens, because Ollama silently drops the start of a longer prompt. A prompt that might not fit (about 24,000 characters) is refused |
 | `fallback_reason` | error class and status code only, such as `RateLimitError:429`, or a fixed word such as `circuit_open` |
 
 - [x] Write the tests with a fake Claude client and a fake Ollama, and see them fail:
@@ -217,7 +233,7 @@ Every pull request needs passing tests, the guardrail check and one peer review.
 | `PostToolUse`, all tools | Returns `updatedToolOutput` with every string masked and the result's structure unchanged |
 | `PostToolUse` and `PostToolUseFailure`, all tools | `audit_hook.py` appends time, session, tool and status to `logs/audit.jsonl`, with no content |
 
-**When a hook breaks:** `run_hook.sh` turns any crash or missing Python into a block. `"onFailure": "block"` also covers timeouts, but only on Claude Code 2.1.295 or later, so everyone should update. If masking fails after a tool has run, the hook hides the whole result.
+**When a hook breaks:** `run_hook.sh` turns any crash or missing Python into a block. `"onFailure": "block"` also covers timeouts, but only on Claude Code 2.1.295 or later, so everyone should update. If masking fails after a tool has run, or takes over 20 seconds, the hook hides the whole result.
 
 **`@file` mentions skip the hooks,** so the settings deny reading `data/*.csv` and `.env` directly. Use the ledger MCP server to look at ledger data.
 
@@ -322,7 +338,17 @@ Fill this in as each task finishes. Evidence means a test result, a commit or a 
 | 3. Hooks | Day 1 PM | Built, switched off until `pii.py` is merged | | Branch `feat/api-core` | 27 hook tests pass. Checked in Claude Code 2.1.212 and 2.1.345 with a stand-in masker (15 Dec 2026) |
 | 4. MCP, skills, subagents | Day 2 AM | Built, real ledger run pending | | Branch `feat/api-core` | 8 config tests pass. Trial runs with a stand-in ledger: 4 of 4 deposits cited, no invented IDs, no SAR for the ordinary account (15 Dec 2026) |
 | 5. API and approval | Day 2 AM | Built, waiting for Members 2, 3 and 4 | | Branch `feat/api-core` | 41 API tests pass. Live server run with stand-ins (15 Dec 2026) |
+| Review of tasks 1 to 5 | | Done | 15 Dec 2026 | Branch `feat/api-core` | Independent review: 12 important findings, all fixed or written into section 4. 157 tests pass. Trial repeated with hooks on, in both Claude Code versions |
 | 6. Release gate and demo | Day 2 PM | Not started | | | |
+
+### Known small issues
+
+Found in the review and left for later:
+
+- Blocked prompts and tool calls are not in the audit log.
+- If card numbers are used as field names, masking can merge two of them, or leave one visible when the result is hidden.
+- Timestamps without a time zone are accepted. Ledger data should use UTC.
+- `.env` is loaded only by the API. A script that calls `call_llm` directly must call `load_dotenv()` first, including the Task 2 live check.
 
 ## 10. Done means
 
