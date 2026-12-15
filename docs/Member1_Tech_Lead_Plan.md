@@ -1,0 +1,281 @@
+# Project 3: Fraud, AML & KYC Investigation Assistant
+
+## Member 1 plan and execution: Tech Lead & Claude Architect
+
+| Name | Email | GitHub |
+|---|---|---|
+| Minal Patil | via GitHub | [minal-gridx](https://github.com/minal-gridx) |
+
+**Status:** plan written 15 December 2026, build not started.
+**Spec:** `Project_03_FinServ_Fraud_AML_KYC_Investigator.docx`, with the Participant Helper Guide and the AI Guardrails resource list.
+
+> For Claude Code: run this plan with superpowers:executing-plans or superpowers:subagent-driven-development. Read the spec first.
+
+## 1. Goal
+
+**The product:** an assistant that finds structuring, smurfing and mule patterns in a transaction ledger, screens names against a mock sanctions list, and drafts a SAR narrative. A Compliance Officer approves or rejects every draft.
+
+**My part:** the Claude setup, the Claude-to-Ollama router, the shared contracts and the API that joins the team's work together.
+
+**Targets from the spec**
+
+- SAR investigation and drafting in under 3 minutes, down from 45.
+- 100% of card numbers, IBANs, Aadhaar numbers and SSNs masked before any LLM call.
+- Zero invented transaction IDs or amounts in a narrative.
+
+## 2. Who owns what
+
+Rows marked † are files the spec needs but assigns to nobody. The owner shown is my proposal for the kickoff.
+
+| Member | Branch | Owns |
+|---|---|---|
+| **1: Tech Lead (me)** | `feat/api-core` | `CLAUDE.md`, `.claude/`, `app/llm_router.py`, `app/contracts.py`†, `app/main.py`†, `.mcp.json`†, `scripts/`†, `requirements.txt`† |
+| 2: Data & AML agents | `feat/agents-data`† | `app/agents/` (includes the LangGraph flow), `data/` |
+| 3: FinCrime guardrails | `feat/guardrails-mcp` | `app/guardrails/`, `policies/`, `mcp_servers/`† |
+| 4: UI & DevOps | `feat/ui-eval`, `feat/infra-deploy` | `ui/`, `tests/`, Docker and compose files |
+
+Each member adds tests for their own code under `tests/`. Member 4 owns the two gate files, `test_guardrails_24.py` and `test_eval_gate.py`.
+
+## 3. Corrections to the spec
+
+Four things do not work as the spec describes them. I need the team to agree to these at kickoff.
+
+| The spec says | The problem | What we do |
+|---|---|---|
+| Use `claude-sonnet-4-5` | Anthropic retired it on 30 November 2026, so every call would fall to Ollama | Use `claude-sonnet-5-5`, set by `CLAUDE_MODEL`. Confirm with the trainer |
+| Ledger MCP is `@modelcontextprotocol/server-sqlite` | The package is not on npm | Member 3 writes a small read-only DuckDB server |
+| A `PreToolUse` hook masks data | That hook sees what Claude sends to a tool, not what comes back, so ledger rows would arrive unmasked | Mask results in `PostToolUse`, and also inside the MCP server |
+| The router reads `content[0].text` with a 1,200-token limit | The new model can return a thinking block first, and thinking counts toward the limit | Pick blocks by type, and allow 4,000 tokens |
+
+## 4. Contracts to agree in hour 1
+
+Nobody writes feature code until these are merged. They let all four of us work in parallel.
+
+```python
+# app/contracts.py  (Member 1)
+class LLMResult(BaseModel):
+    provider: Literal["claude", "ollama_fallback"]
+    model: str
+    text: str
+    fallback_reason: str | None = None
+
+class TxnEvidence(BaseModel):
+    txn_id: str
+    timestamp: datetime
+    account_id: str
+    counterparty: str
+    amount: Decimal
+    currency: str
+    typology: Literal["structuring", "velocity", "mule", "round_trip"]
+
+class SanctionsMatch(BaseModel):
+    counterparty: str
+    listed_name: str
+    score: float                # 0 to 100
+
+class SARDraft(BaseModel):
+    who: str
+    what: str
+    when: str
+    where: str
+    why: str
+    cited_txn_ids: list[str]
+
+class InvestigationResult(BaseModel):
+    case_id: str
+    account_id: str
+    investigator_id: str
+    evidence: list[TxnEvidence]
+    sanctions: list[SanctionsMatch]
+    draft: SARDraft | None      # None when there is nothing suspicious
+    llm: LLMResult | None
+    status: Literal["no_findings", "pending_review", "approved", "rejected"]
+    requires_compliance_hitl: Literal[True] = True
+    ai_generated: Literal[True] = True
+```
+
+| Function | Owner | Used by |
+|---|---|---|
+| `call_llm(system_prompt: str, user_prompt: str, max_tokens: int = 4000) -> LLMResult` | 1 | 2 |
+| `run_investigation(account_id: str, days: int, investigator_id: str) -> InvestigationResult` in `app/agents/graph.py` | 2 | 1 |
+| `mask_text(text: str) -> str` and `find_sensitive(text: str) -> list[str]` in `app/guardrails/pii.py`. `find_sensitive` returns entity types, never values | 3 | 1, 2 |
+| `current_user(authorization: str) -> User` in `app/guardrails/auth.py`, where `User` has `user_id`, `role`, `allowed_accounts` | 3 | 1 |
+| MCP server `ledger_db` with read-only tools `get_transactions`, `run_typology_checks`, `screen_counterparties` | 3 | 1 |
+
+| API endpoint | Who may call it |
+|---|---|
+| `GET /healthz` | anyone |
+| `POST /api/v1/investigations` with `account_id`, `days` | investigator with access to the account |
+| `GET /api/v1/investigations/{case_id}` | the case's investigator, or a compliance officer |
+| `POST /api/v1/investigations/{case_id}/decision` with `decision`, `reason` | a compliance officer who did not open the case |
+| `POST /api/v1/smoke-test` | any signed-in user |
+
+## 5. Two-day schedule
+
+| When | My work | Gate before moving on |
+|---|---|---|
+| Day 1, 09:30 | Kickoff: agree sections 2, 3 and 4 | All four members agree |
+| Day 1 AM | Task 1: repo, rules, contracts | Contracts merged to `main` |
+| Day 1 PM | Task 2: router. Task 3: hooks | Router falls back with Claude switched off |
+| Day 1, 18:00 | Merge and smoke test with the team | One SAR draft works end to end |
+| Day 2 AM | Task 4: MCP, skills, subagents. Task 5: API | `/investigate-txn ACC-9042` works |
+| Day 2, 14:00 | Integration check | All 24 guardrail tests pass |
+| Day 2 PM | Task 6: release gate and demo | Zero PII leaks, then go-live |
+
+Every pull request needs passing tests, the guardrail check and one peer review. The team also meets at 14:00 and 18:00 each day.
+
+## 6. Rules for every task
+
+- Python 3.12. `anthropic>=2.21,<3`. LLM calls go only through `app/llm_router.py`.
+- Synthetic data only. Keys live in `.env`, which is never committed.
+- Nothing files a SAR or freezes an account. `requires_compliance_hitl` is always `True`.
+- Every anomaly in a narrative cites its exact `txn_id` and `timestamp`.
+- Logs and error messages never contain prompt text or unmasked values.
+
+## 7. Tasks
+
+### Task 1: Repo, rules and contracts
+
+**Files:** create `CLAUDE.md`, `requirements.txt`, `.gitignore`, `.env.example`, `app/contracts.py`, `tests/test_contracts.py`
+
+- [ ] Write `tests/test_contracts.py` and see it fail:
+  - `test_hitl_cannot_be_disabled`: building `InvestigationResult` with `requires_compliance_hitl=False` raises `ValidationError`.
+  - `test_ai_label_cannot_be_removed`: the same for `ai_generated=False`.
+  - `test_amount_is_exact`: `TxnEvidence(amount="9800.10")` gives `Decimal("9800.10")`.
+- [ ] Write `app/contracts.py` from section 4. Run `pytest tests/test_contracts.py -v` and expect 3 passed.
+- [ ] Write `CLAUDE.md` with the spec's four rules word for word, followed by section 6.
+- [ ] Write `.env.example` with names only: `ANTHROPIC_API_KEY`, `CLAUDE_MODEL`, `OLLAMA_BASE_URL`, `OLLAMA_MODEL`. Put `.env` in `.gitignore`.
+- [ ] Commit, open the pull request, and get all three teammates to approve the contracts.
+
+### Task 2: Claude-to-Ollama router
+
+**Files:** create `app/llm_router.py`, `tests/test_llm_router.py`
+**Uses:** `LLMResult` and Member 3's `find_sensitive`. **Provides:** `call_llm`, `UnmaskedDataError`, `LLMUnavailableError`
+
+| Decision | Value |
+|---|---|
+| Claude timeout and retries | 30 seconds, 1 SDK retry |
+| Claude effort | `output_config={"effort": "low"}`; no `temperature` |
+| Ollama timeout | 120 seconds, because the spec's 30 is tight for an 8B model on a laptop |
+| Falls back to Ollama on | any Claude API or connection error, a refusal, or a reply cut off at the token limit |
+| Circuit breaker | opens after 3 failures in a row (429, 5xx, timeout), skips Claude for 60 seconds, then tries once |
+| `fallback_reason` | error class and status code only, such as `RateLimitError:429` |
+
+- [ ] Write the tests with a fake Claude client and a fake Ollama, and see them fail:
+  - `test_claude_answers_first`: provider is `claude`.
+  - `test_thinking_block_is_skipped`: a reply of thinking then text returns the text.
+  - `test_falls_back`, for 429, 500, timeout, 401, refusal and cut-off reply: provider is `ollama_fallback`.
+  - `test_breaker_opens_and_recovers`: after 3 failures the fourth call never reaches Claude. After 60 seconds it does.
+  - `test_unmasked_prompt_is_refused`: a prompt containing `4111 1111 1111 1111` raises `UnmaskedDataError`, and neither provider is called.
+  - `test_reason_has_no_prompt_text`: an error that echoes the prompt does not reach `fallback_reason`.
+  - `test_both_down`: raises `LLMUnavailableError`.
+- [ ] Write `app/llm_router.py`. Run `pytest tests/test_llm_router.py -v` and expect all passed.
+- [ ] Live check: one call with a real key, then one with Claude's address set to an unreachable host. Record both providers in section 9.
+- [ ] Commit.
+
+### Task 3: Masking and audit hooks
+
+**Files:** create `scripts/mask_pci_pii.py`, `scripts/audit_hook.py`, `.claude/settings.json`, `tests/test_hooks.py`
+**Uses:** Member 3's `mask_text` and `find_sensitive`
+
+| Event | What the hook does |
+|---|---|
+| `UserPromptSubmit` | Blocks a prompt with sensitive data. Claude Code cannot rewrite a prompt here |
+| `PreToolUse`, all tools | Blocks a tool call containing sensitive data, except `Write` and `Edit` under `data/` and `tests/`, where the fake card numbers live |
+| `PostToolUse`, all tools | Returns `updatedToolOutput` with every string masked and the result's structure unchanged |
+| `PostToolUse`, all tools | `audit_hook.py` appends time, session, tool and status to `logs/audit.jsonl`, with no content |
+
+`UserPromptSubmit` and `PreToolUse` set `"onFailure": "block"`. Without it, a crashed hook lets the call through. `PostToolUse` cannot block this way, so the MCP server must mask its own output too.
+
+- [ ] Write tests that run the scripts with JSON on standard input, and see them fail:
+  - `test_prompt_with_card_is_blocked`: exit code 2, and the card number is not in the error text.
+  - `test_clean_prompt_passes`: exit code 0.
+  - `test_tool_output_is_masked`: a nested result has no card number and keeps the same keys.
+  - `test_seed_data_write_is_allowed`: a `Write` to `data/aml_transactions.csv` passes.
+  - `test_path_escape_is_blocked`: a `Write` to `data/../app/x.py` containing a card number is blocked.
+  - `test_bad_json_blocks`: exit code 2.
+- [ ] Write both scripts and `.claude/settings.json`. Run `pytest tests/test_hooks.py -v` and expect all passed.
+- [ ] In Claude Code, paste a test card number and confirm the prompt is blocked. Commit.
+
+### Task 4: MCP servers, skills, subagents and command
+
+**Files:** create `.mcp.json`, `.claude/skills/aml-typology-check/SKILL.md`, `.claude/skills/sar-narrative-drafter/SKILL.md`, three files in `.claude/agents/`, `.claude/commands/investigate-txn.md`, `tests/test_claude_config.py`
+
+| Item | What it does | Tools allowed |
+|---|---|---|
+| MCP `ledger_db` | Member 3's read-only DuckDB server | – |
+| MCP `aml_policies` | `@modelcontextprotocol/server-filesystem@2.4.3` on `./data/aml_rules` | – |
+| Skill `aml-typology-check` | Runs the ledger checks and explains the scores. Never calculates them itself | – |
+| Skill `sar-narrative-drafter` | Writes Who, What, When, Where, Why, with a `txn_id` and time on every claim | – |
+| `TxnAnalyzerAgent` | Finds velocity and structuring patterns | `get_transactions`, `run_typology_checks` |
+| `SanctionsScreenAgent` | Scores names against the sanctions list | `screen_counterparties` |
+| `SARDrafterAgent` | Writes the draft from verified evidence | policy file reading only |
+| `/investigate-txn` | Runs the three agents in order and shows the brief for human review | – |
+
+- [ ] Write `tests/test_claude_config.py` and see it fail:
+  - `test_agents_have_explicit_tools`: no agent leaves out `tools`, which would give it everything.
+  - `test_no_agent_can_write`: none has `Write`, `Edit` or `Bash`.
+  - `test_mcp_versions_pinned`: every `npx` package has an exact version.
+- [ ] Write the files. Run `pytest tests/test_claude_config.py -v` and expect 3 passed.
+- [ ] Run `/investigate-txn ACC-9042`. Expect all four $9,800 deposits cited, and no cited ID missing from the ledger.
+- [ ] Run it on an ordinary account. Expect "no suspicious pattern" and no SAR draft. Commit.
+
+### Task 5: API and human approval
+
+**Files:** create `app/main.py`, `tests/test_api.py`
+**Uses:** `run_investigation`, `current_user`, and the contracts
+
+- [ ] Write the tests with fake versions of Member 2's and Member 3's functions, and see them fail:
+  - `test_no_token_is_401`.
+  - `test_other_account_is_403`: an investigator without access to the account.
+  - `test_unknown_account_is_404`.
+  - `test_investigator_cannot_approve`: 403.
+  - `test_cannot_approve_own_case`: 403, even with the compliance role.
+  - `test_reject_needs_reason`: an empty reason gives 422.
+  - `test_second_decision_is_409`: a decided case cannot be changed.
+  - `test_both_models_down_is_503`: the message is plain and contains no case data.
+- [ ] Write `app/main.py` with the five endpoints. Run `pytest tests/test_api.py -v` and expect all passed.
+- [ ] Replace the fakes with the merged code and run one case through Member 4's screen. Commit.
+
+### Task 6: Release gate and demo
+
+- [ ] Run `pytest tests/test_guardrails_24.py tests/test_eval_gate.py -v`. Any failure stops the release.
+- [ ] Time one full investigation of `ACC-9042`. It must be under 3 minutes.
+- [ ] Turn Claude off and repeat. The screen must show that Ollama answered.
+- [ ] Member 4 starts the production stack. Check `/healthz` and `/api/v1/smoke-test`.
+- [ ] Rehearse the demo:
+  1. Investigate `ACC-9042` and show the four deposits.
+  2. Show a masked card number.
+  3. Try to approve as the investigator, and get refused.
+  4. Approve as the Compliance Officer.
+  5. Switch Claude off and run again.
+
+## 8. Risks
+
+| Risk | What I do about it |
+|---|---|
+| A teammate's code arrives late | Build against the section 4 contracts with fakes, and swap at 14:00 |
+| Masking is not ready on Day 1 | Hooks and router refuse everything until it is, so ask Member 3 to deliver `pii.py` first |
+| Ollama is too slow on a laptop | Download `llama3.1:8b` (about 5 GB) before Day 1 and time it |
+| Docker is missing on my Mac | Member 4 tests containers, or I install Docker Desktop before Day 2 |
+| The trainer insists on the old model | Change `CLAUDE_MODEL`. Amazon Bedrock still serves it, but that needs a different client |
+
+## 9. Execution log
+
+Fill this in as each task finishes. Evidence means a test result, a commit or a screenshot.
+
+| Task | Planned | Status | Finished | Commit or PR | Evidence |
+|---|---|---|---|---|---|
+| 1. Repo, rules, contracts | Day 1 AM | Not started | | | |
+| 2. Router | Day 1 PM | Not started | | | |
+| 3. Hooks | Day 1 PM | Not started | | | |
+| 4. MCP, skills, subagents | Day 2 AM | Not started | | | |
+| 5. API and approval | Day 2 AM | Not started | | | |
+| 6. Release gate and demo | Day 2 PM | Not started | | | |
+
+## 10. Done means
+
+- [ ] All six tasks are merged to `main` with a peer review.
+- [ ] The three targets in section 1 are measured, with results in section 9.
+- [ ] All 24 guardrail tests pass, with zero PII leaks in the red-team run.
+- [ ] The team has rehearsed the demo once, including the Ollama fallback.
