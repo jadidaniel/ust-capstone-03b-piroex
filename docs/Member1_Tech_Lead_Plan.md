@@ -105,6 +105,18 @@ class InvestigationResult(Contract):
 | `current_user(authorization: str) -> User` in `app/guardrails/auth.py`, where `User` has `user_id`, `role`, `allowed_accounts` | 3 | 1 |
 | MCP server `ledger_db` with read-only tools `get_transactions`, `run_typology_checks`, `screen_counterparties` | 3 | 1 |
 
+The MCP server lives at `mcp_servers/ledger_db.py`. Every tool takes `account_id: str` and `days: int`, masks its results and errors, and returns a list:
+
+| MCP tool | Each item in the list |
+|---|---|
+| `get_transactions` | the `TxnEvidence` fields except `typology`, plus `direction`, `channel` and `note` |
+| `run_typology_checks` | `typology`, `score` (0 to 100), `reason`, `evidence` (a list of `TxnEvidence`) |
+| `screen_counterparties` | the `SanctionsMatch` fields |
+
+Two notes for Member 3. In the pinned `mcp` 2.3.0, `FastMCP` is now `MCPServer`, imported from `mcp.server.mcpserver`. The file `data/aml_rules/sar_guidelines.md` must keep that name.
+
+**To decide as a team:** `SanctionsMatch` does not say whether a match came from the OFAC or the PEP list, and the trial investigation flagged this as missing. I suggest adding a `list_type` field.
+
 | API endpoint | Who may call it |
 |---|---|
 | `GET /healthz` | anyone |
@@ -229,12 +241,16 @@ git mv .claude/settings.hooks-off.json .claude/settings.json
 | `SARDrafterAgent` | Writes the draft from verified evidence | policy file reading only |
 | `/investigate-txn` | Runs the three agents in order and shows the brief for human review | – |
 
-- [ ] Write `tests/test_claude_config.py` and see it fail:
-  - `test_agents_have_explicit_tools`: no agent leaves out `tools`, which would give it everything.
-  - `test_no_agent_can_write`: none has `Write`, `Edit` or `Bash`.
+Windows teammates set `AML_PYTHON=.venv/Scripts/python.exe`, because `.mcp.json` points at the macOS and Linux path. The policy server asks for Node 24; on Node 22 it works with a warning.
+
+- [x] Write `tests/test_claude_config.py` and see it fail:
+  - `test_agents_have_exactly_the_planned_tools`: no agent can write files, run commands or use another agent's tools.
   - `test_mcp_versions_pinned`: every `npx` package has an exact version.
-- [ ] Write the files. Run `pytest tests/test_claude_config.py -v` and expect 3 passed.
-- [ ] Run `/investigate-txn ACC-9042`. Expect all four $9,800 deposits cited, and no cited ID missing from the ledger.
+  - `test_policy_server_cannot_write`: its write tools are denied in the settings. This takes effect when the Task 3 settings are switched on.
+  - `test_no_dollar_amounts`: in commands and skills, Claude Code would read `$9,800` as "argument 9".
+- [x] Write the files. Run `pytest tests/test_claude_config.py -v` and expect 8 passed.
+- [x] Try the command in Claude Code with a stand-in ledger server, on a structuring account, an ordinary account and a ledger that fails to start.
+- [ ] With the real ledger, run `/investigate-txn ACC-9042`. Expect all four $9,800 deposits cited, and no cited ID missing from the ledger.
 - [ ] Run it on an ordinary account. Expect "no suspicious pattern" and no SAR draft. Commit.
 
 ### Task 5: API and human approval
@@ -287,7 +303,7 @@ Fill this in as each task finishes. Evidence means a test result, a commit or a 
 | 1. Repo, rules, contracts | Day 1 AM | Built, awaiting team approval | | Branch `feat/api-core` | 6 contract tests pass (15 Dec 2026) |
 | 2. Router | Day 1 PM | Built, live check pending | | Branch `feat/api-core` | 29 router tests pass (15 Dec 2026). Live check needs an API key and `llama3.1:8b` |
 | 3. Hooks | Day 1 PM | Built, switched off until `pii.py` is merged | | Branch `feat/api-core` | 27 hook tests pass. Checked in Claude Code 2.1.212 and 2.1.345 with a stand-in masker (15 Dec 2026) |
-| 4. MCP, skills, subagents | Day 2 AM | Not started | | | |
+| 4. MCP, skills, subagents | Day 2 AM | Built, real ledger run pending | | Branch `feat/api-core` | 8 config tests pass. Trial runs with a stand-in ledger: 4 of 4 deposits cited, no invented IDs, no SAR for the ordinary account (15 Dec 2026) |
 | 5. API and approval | Day 2 AM | Not started | | | |
 | 6. Release gate and demo | Day 2 PM | Not started | | | |
 

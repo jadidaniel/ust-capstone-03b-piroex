@@ -2,7 +2,13 @@
   "permissions": {
     "deny": [
       "Read(/data/*.csv)",
-      "Read(.env)"
+      "Read(.env)",
+      "mcp__aml_policies__write_file",
+      "mcp__aml_policies__append_file",
+      "mcp__aml_policies__edit_file",
+      "mcp__aml_policies__move_file",
+      "mcp__aml_policies__copy_file",
+      "mcp__aml_policies__create_directory"
     ]
   },
   "hooks": {
