@@ -4,7 +4,7 @@ from decimal import Decimal
 import pytest
 from pydantic import ValidationError
 
-from app.contracts import InvestigationResult, TxnEvidence
+from app.contracts import InvestigationResult, SanctionsMatch, TxnEvidence
 
 
 def make_evidence(**overrides) -> TxnEvidence:
@@ -62,3 +62,9 @@ def test_amount_is_exact():
 def test_unknown_fields_are_rejected():
     with pytest.raises(ValidationError):
         make_evidence(card_number="not part of the contract")
+
+
+@pytest.mark.parametrize("score", [-1, 101, float("nan")])
+def test_sanctions_score_is_0_to_100(score):
+    with pytest.raises(ValidationError):
+        SanctionsMatch(counterparty="a", listed_name="b", score=score)

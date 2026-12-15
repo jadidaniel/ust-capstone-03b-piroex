@@ -1,11 +1,12 @@
 """Claude Code hook that keeps card numbers and personal IDs away from the model.
 
 Blocks prompts and tool calls that contain sensitive data, and masks tool results.
-Run through run_hook.sh, which turns any crash here into a block.
+Any failure blocks the action or hides the result. Messages name the error, never the data.
 """
 
 import json
 import sys
+import threading
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -16,11 +17,13 @@ sys.path.insert(0, str(ROOT))
 # Synthetic card numbers have to be written somewhere: only these folders.
 SEED_FOLDERS = (ROOT / "data", ROOT / "tests")
 WITHHELD = "[withheld: masking failed]"
-SHORTEST_NUMERIC_ID = 12  # digits; Aadhaar
+SHORTEST_NUMERIC_ID = 9  # digits; SSN
+MASKING_SECONDS = 20  # must stay below the hook timeout in the settings
 
 
 def main() -> None:
-    event = json.load(sys.stdin)
+    # Read bytes: Windows would otherwise decode the text as cp1252.
+    event = json.load(sys.stdin.buffer)
     handlers = {
         "UserPromptSubmit": check_prompt,
         "PreToolUse": check_tool_call,
@@ -47,11 +50,11 @@ def mask_tool_output(event: dict) -> None:
     try:
         from app.guardrails.pii import find_sensitive, mask_text
 
-        def mask_number(number: int) -> int:
-            text = str(number)
-            return 0 if len(text) >= SHORTEST_NUMERIC_ID and find_sensitive(text) else number
+        def mask_number(number: float) -> float:
+            digits = digits_of(number)
+            return 0 if digits and find_sensitive(digits) else number
 
-        safe = transform(original, mask_text, mask_number)
+        safe = within_deadline(lambda: transform(original, mask_text, mask_number))
     except Exception:
         # A failure here cannot block: the tool already ran. Hide the result instead.
         safe = transform(original, lambda _: WITHHELD, lambda _: 0, keep_keys=True)
@@ -63,13 +66,13 @@ def mask_tool_output(event: dict) -> None:
 def transform(
     value: Any,
     on_text: Callable[[str], str],
-    on_number: Callable[[int], int],
+    on_number: Callable[[float], float],
     keep_keys: bool = False,
 ) -> Any:
     """Apply the functions to every string and number, keeping the structure unchanged."""
     if isinstance(value, str):
         return on_text(value)
-    if isinstance(value, int) and not isinstance(value, bool):
+    if isinstance(value, int | float) and not isinstance(value, bool):
         return on_number(value)
     if isinstance(value, list):
         return [transform(item, on_text, on_number, keep_keys) for item in value]
@@ -91,13 +94,39 @@ def find_in(value: Any) -> str:
         found.update(find_sensitive(text))
         return text
 
-    def collect_number(number: int) -> int:
-        if len(str(number)) >= SHORTEST_NUMERIC_ID:
-            collect(str(number))
+    def collect_number(number: float) -> float:
+        collect(digits_of(number))
         return number
 
-    transform(value, collect, collect_number)
+    within_deadline(lambda: transform(value, collect, collect_number))
     return ", ".join(sorted(found))
+
+
+def digits_of(number: float) -> str:
+    """Return a whole number's digits if there are enough of them to be an ID, or ""."""
+    digits = str(int(number)) if number == number // 1 else ""
+    return digits if len(digits) >= SHORTEST_NUMERIC_ID else ""
+
+
+def within_deadline(work: Callable[[], Any]) -> Any:
+    """Run the work, or raise TimeoutError before Claude Code gives up on this hook."""
+    result: list[Any] = []
+    errors: list[Exception] = []
+
+    def run() -> None:
+        try:
+            result.append(work())
+        except Exception as error:
+            errors.append(error)
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(MASKING_SECONDS)
+    if errors:
+        raise errors[0]
+    if not result:
+        raise TimeoutError
+    return result[0]
 
 
 def is_seed_data_write(event: dict) -> bool:
@@ -113,4 +142,8 @@ def block(reason: str) -> None:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as error:
+        # Claude Code shows this to the model, so leave out the message and traceback.
+        block(f"the masking hook failed ({type(error).__name__}).")

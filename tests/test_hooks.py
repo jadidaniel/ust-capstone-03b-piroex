@@ -1,9 +1,11 @@
 """Hook tests: run the real scripts the way Claude Code does, in a copy of the project."""
 
 import json
+import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -13,7 +15,7 @@ CARD = "4111 1111 1111 1111"
 # Stand-in for Member 3's app/guardrails/pii.py
 FAKE_PII = f"""
 def find_sensitive(text):
-    return ["CREDIT_CARD"] if {CARD!r} in text or "4111111111111111" in text else []
+    return ["CREDIT_CARD"] if {CARD!r} in text or "4111111111111111" in text or text == "123456789" else []
 
 def mask_text(text):
     return text.replace({CARD!r}, "<CREDIT_CARD>")
@@ -32,13 +34,16 @@ def project(tmp_path):
 
 def run_hook(project, script, payload):
     stdin = payload if isinstance(payload, str) else json.dumps(payload)
-    return subprocess.run(
+    result = subprocess.run(
         ["sh", str(project / "scripts/run_hook.sh"), script],
-        input=stdin,
+        input=stdin.encode(),
         capture_output=True,
-        text=True,
         timeout=30,
+        # Windows reads piped text as cp1252 unless told otherwise.
+        env={**os.environ, "PYTHONIOENCODING": "cp1252"},
     )
+    result.stdout, result.stderr = result.stdout.decode(), result.stderr.decode()
+    return result
 
 
 def mask(project, payload):
@@ -114,6 +119,56 @@ def test_tool_output_is_masked(project):
         "rows": [{"n": 0}],
         "ok": True,
     }
+
+
+def test_ordinary_numbers_are_kept(project):
+    assert new_output(mask(project, after({"text": CARD, "rows": 1234567890, "x": 1.5}))) == {
+        "text": "<CREDIT_CARD>",
+        "rows": 1234567890,
+        "x": 1.5,
+    }
+
+
+@pytest.mark.parametrize("number", [123456789, 4111111111111111.0])
+def test_numbers_that_hold_ids_are_caught(project, number):
+    assert mask(project, before("Bash", command="x", n=number)).returncode == 2
+    assert new_output(mask(project, after({"n": number}))) == {"n": 0}
+
+
+def test_other_languages_survive(project):
+    raw = json.dumps(after({"stdout": f"“café” ₹ {CARD}"}), ensure_ascii=False)
+    assert new_output(mask(project, raw)) == {"stdout": "“café” ₹ <CREDIT_CARD>"}
+    raw = json.dumps(before("Bash", command="echo “hi”"), ensure_ascii=False)
+    assert mask(project, raw).returncode == 0
+
+
+@pytest.mark.parametrize("payload", [prompt(CARD), before("Bash", command=CARD)])
+def test_crashing_masking_code_blocks_without_leaking(project, payload):
+    (project / "app/guardrails/pii.py").write_text(
+        "def find_sensitive(t): raise ValueError('cannot read ' + t)\n"
+    )
+    result = mask(project, payload)
+    assert result.returncode == 2
+    assert "ValueError" in result.stderr
+    assert CARD not in result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("payload", [prompt(CARD), after({"stdout": CARD})])
+def test_slow_masking_fails_safe(project, payload):
+    script = project / "scripts/mask_pci_pii.py"
+    code = script.read_text()
+    assert "MASKING_SECONDS = 20" in code
+    script.write_text(code.replace("MASKING_SECONDS = 20", "MASKING_SECONDS = 0.2"))
+    (project / "app/guardrails/pii.py").write_text(
+        "import time\ndef find_sensitive(t): time.sleep(20)\nmask_text = find_sensitive\n"
+    )
+    started = time.monotonic()
+    result = mask(project, payload)
+    assert time.monotonic() - started < 10
+    if payload["hook_event_name"] == "PostToolUse":
+        assert new_output(result) == {"stdout": "[withheld: masking failed]"}
+    else:
+        assert result.returncode == 2
 
 
 def test_mcp_text_output_is_masked(project):

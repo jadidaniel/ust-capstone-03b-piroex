@@ -5,13 +5,16 @@ Error messages and logs name the kind of failure, never case data.
 """
 
 import logging
-from collections.abc import AsyncIterator
+import re
+import traceback
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
-from typing import Annotated, Literal, Protocol
+from pathlib import Path
+from typing import Annotated, Any, Literal, Protocol
 
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, StringConstraints
@@ -62,6 +65,18 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
 app = FastAPI(title="AML/KYC Investigation Assistant", lifespan=lifespan)
 
 
+@app.middleware("http")
+async def hide_unexpected_errors(
+    request: Request, call_next: Callable[[Request], Awaitable[Response]]
+) -> Response:
+    """Stop errors before the server logs them, because their messages can hold case data."""
+    try:
+        return await call_next(request)
+    except Exception as error:
+        _log_error("Request failed", error)
+        return JSONResponse({"detail": "Something went wrong."}, status_code=500)
+
+
 @app.exception_handler(RequestValidationError)
 def invalid_request(_: Request, error: RequestValidationError) -> JSONResponse:
     """Say which field is wrong without repeating its value, as FastAPI does by default."""
@@ -72,7 +87,8 @@ def invalid_request(_: Request, error: RequestValidationError) -> JSONResponse:
 def signed_in_user(authorization: Annotated[str | None, Header()] = None) -> User:
     try:
         from app.guardrails.auth import current_user
-    except ImportError:
+    except ImportError as error:
+        _log_error("Sign-in is not available", error)
         raise HTTPException(503, "Sign-in is not available.") from None
     try:
         if authorization is None:
@@ -98,19 +114,24 @@ def open_investigation(request: InvestigationRequest, user: SignedIn) -> Investi
         raise HTTPException(403, "You do not have access to investigate this account.")
     try:
         from app.agents.graph import run_investigation
-    except ImportError:
-        raise HTTPException(503, "The investigation agents are not available.") from None
+        from app.guardrails.pii import find_sensitive
+    except ImportError as error:
+        _log_error("Agents or masking are not available", error)
+        raise HTTPException(503, "Investigations are not available.") from None
     try:
         case = run_investigation(request.account_id, request.days, user.user_id)
+        # Validate again: Pydantic's model_copy can switch off the safety flags unchecked.
+        case = InvestigationResult.model_validate(case.model_dump())
         _check_new_case(case, request.account_id, user.user_id)
+        if find_sensitive(" | ".join(_texts_in(case.model_dump()))):
+            raise UnmaskedDataError("The agents returned unmasked data")
         case_store.save(case)
     except AccountNotFoundError:
         raise HTTPException(404, "Account not found.") from None
     except LLMUnavailableError:
         raise HTTPException(503, "No AI model is available. Try again later.") from None
     except Exception as error:
-        # The message could hold case data, so log only the kind of error.
-        logger.error("Investigation failed: %s", type(error).__name__)
+        _log_error("Investigation failed", error)
         raise HTTPException(500, "The investigation failed. Nothing was saved.") from None
     return case
 
@@ -140,7 +161,8 @@ def decide_investigation(
         raise HTTPException(403, "You opened this case, so someone else must decide it.")
     try:
         from app.guardrails.pii import mask_text
-    except ImportError:
+    except ImportError as error:
+        _log_error("Masking is not available", error)
         raise HTTPException(503, "Masking is not available, so nothing was saved.") from None
     decision = Decision(
         decision=request.decision,
@@ -176,3 +198,31 @@ def _check_new_case(case: InvestigationResult, account_id: str, investigator_id:
         or case.investigator_id != investigator_id
     ):
         raise ValueError("The agents returned a case that does not match the request")
+
+    suspicious = bool(case.evidence or case.sanctions)
+    if case.status == "no_findings" and (suspicious or case.draft):
+        raise ValueError("A case with findings cannot be reported as clean")
+    if case.status == "pending_review" and not (suspicious and case.draft):
+        raise ValueError("A case for review needs findings and a draft")
+
+    if case.draft:
+        known = {item.txn_id for item in case.evidence}
+        cited = set(case.draft.cited_txn_ids)
+        in_text = set(re.findall(r"\bTXN-\w+", " ".join(_texts_in(case.draft.model_dump()))))
+        if not (cited | in_text) <= known or (known and not cited):
+            raise ValueError("The draft cites transactions that are not in the evidence")
+
+
+def _texts_in(value: Any) -> Iterator[str]:
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict | list):
+        for item in value.values() if isinstance(value, dict) else value:
+            yield from _texts_in(item)
+
+
+def _log_error(what: str, error: Exception) -> None:
+    """Log the kind of error and where it happened, never its message."""
+    frames = traceback.extract_tb(error.__traceback__)
+    where = f"{Path(frames[-1].filename).name}:{frames[-1].lineno}" if frames else "unknown"
+    logger.error("%s: %s at %s", what, type(error).__name__, where)

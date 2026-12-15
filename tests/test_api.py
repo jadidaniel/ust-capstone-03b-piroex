@@ -5,6 +5,7 @@ import sys
 import types
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -15,7 +16,9 @@ from app.contracts import (
     InvestigationResult,
     LLMResult,
     NotAuthenticatedError,
+    SanctionsMatch,
     SARDraft,
+    TxnEvidence,
 )
 from app.llm_router import LLMUnavailableError, UnmaskedDataError
 
@@ -44,14 +47,35 @@ def current_user(authorization):
     return USERS[authorization]
 
 
+def make_evidence(**overrides):
+    fields = {
+        "txn_id": "TXN-0101",
+        "timestamp": "2026-12-01T09:32:00Z",
+        "account_id": "ACC-9042",
+        "counterparty": "Cash deposit",
+        "amount": "9800.00",
+        "currency": "USD",
+        "typology": "structuring",
+    }
+    return TxnEvidence(**(fields | overrides))
+
+
+def make_draft(**overrides):
+    fields = dict.fromkeys(("who", "what", "when", "where", "why"), "w")
+    return SARDraft(**(fields | {"cited_txn_ids": ["TXN-0101"]} | overrides))
+
+
+MATCH = SanctionsMatch(counterparty="Orlov", listed_name="ORLOV", score=94)
+
+
 def make_result(account_id="ACC-9042", investigator_id="inv-1", **overrides):
     fields = {
         "case_id": "CASE-1",
         "account_id": account_id,
         "investigator_id": investigator_id,
-        "evidence": [],
+        "evidence": [make_evidence()],
         "sanctions": [],
-        "draft": SARDraft(who="w", what="w", when="w", where="w", why="w", cited_txn_ids=[]),
+        "draft": make_draft(),
         "llm": LLMResult(provider="claude", model="m", text="t"),
         "status": "pending_review",
     }
@@ -78,7 +102,10 @@ def agents(monkeypatch, tmp_path):
         "app.agents.graph": {"run_investigation": fake.run_investigation},
         "app.guardrails": {},
         "app.guardrails.auth": {"current_user": current_user},
-        "app.guardrails.pii": {"mask_text": lambda text: text.replace(CARD, "<CREDIT_CARD>")},
+        "app.guardrails.pii": {
+            "mask_text": lambda text: text.replace(CARD, "<CREDIT_CARD>"),
+            "find_sensitive": lambda text: ["CREDIT_CARD"] if CARD in text else [],
+        },
     }
     for name, contents in modules.items():
         module = types.ModuleType(name)
@@ -242,7 +269,9 @@ def test_simultaneous_decisions_have_one_winner(api):
 
 
 def test_clean_case_has_nothing_to_decide(api, agents):
-    agents.behave = lambda *_: make_result(status="no_findings", draft=None, llm=None)
+    agents.behave = lambda *_: make_result(
+        status="no_findings", evidence=[], draft=None, llm=None
+    )
     open_case(api)
     assert decide(api).status_code == 409
 
@@ -266,6 +295,22 @@ def test_both_models_down_is_503(api, agents):
         lambda *_: make_result(status="approved"),
         lambda *_: make_result(account_id="ACC-1001"),
         lambda *_: make_result(investigator_id="someone-else"),
+        # model_copy skips Pydantic's checks, so the API has to repeat them.
+        lambda *_: make_result().model_copy(update={"requires_compliance_hitl": False}),
+        lambda *_: make_result().model_copy(update={"ai_generated": False}),
+        # Invented or missing citations
+        lambda *_: make_result(draft=make_draft(cited_txn_ids=["TXN-0101", "TXN-9999"])),
+        lambda *_: make_result(draft=make_draft(what="see TXN-9999")),
+        lambda *_: make_result(draft=make_draft(cited_txn_ids=[])),
+        # A status that contradicts the contents
+        lambda *_: make_result(draft=None),
+        lambda *_: make_result(evidence=[], draft=make_draft(cited_txn_ids=[])),
+        lambda *_: make_result(status="no_findings", draft=None),
+        lambda *_: make_result(status="no_findings", evidence=[], sanctions=[MATCH], draft=None),
+        lambda *_: make_result(status="no_findings", evidence=[]),
+        # Unmasked text
+        lambda *_: make_result(draft=make_draft(who=f"paid by\n{CARD}")),
+        lambda *_: make_result(evidence=[make_evidence(counterparty=CARD)]),
     ],
 )
 def test_bad_agent_result_is_500_and_not_saved(api, agents, caplog, behave):
@@ -275,6 +320,54 @@ def test_bad_agent_result_is_500_and_not_saved(api, agents, caplog, behave):
     assert response.status_code == 500
     assert "secret" not in response.text + caplog.text
     assert api.get(f"{CASES}/CASE-1", headers=as_user("officer")).status_code == 404
+
+
+def test_sanctions_only_case_needs_no_citation(api, agents):
+    agents.behave = lambda *_: make_result(
+        evidence=[], sanctions=[MATCH], draft=make_draft(cited_txn_ids=[])
+    )
+    assert open_case(api).status_code == 201
+
+
+@pytest.mark.parametrize("path", ["", "/CASE-1/decision"])
+def test_missing_masking_code_is_503(api, monkeypatch, path):
+    if path:
+        open_case(api)
+    monkeypatch.setitem(sys.modules, "app.guardrails.pii", None)
+    response = decide(api) if path else open_case(api)
+    assert response.status_code == 503
+
+
+@pytest.mark.parametrize("broken", ["masking", "sign-in", "storage"])
+def test_unexpected_error_does_not_leak(agents, monkeypatch, caplog, broken):
+    # The real server logs whatever escapes, so check the log as well as the response.
+    api = TestClient(main.app, raise_server_exceptions=False)
+    open_case(api)
+    fail = raises(ValueError(f"cannot read {CARD}"))
+    if broken == "masking":
+        monkeypatch.setattr(sys.modules["app.guardrails.pii"], "mask_text", fail)
+    elif broken == "sign-in":
+        monkeypatch.setattr(sys.modules["app.guardrails.auth"], "current_user", fail)
+    else:
+        monkeypatch.setattr(main.case_store, "load", fail)
+    with caplog.at_level(logging.DEBUG):
+        response = decide(api)
+    assert response.status_code == 500
+    assert CARD not in response.text + caplog.text
+    assert "ValueError" in caplog.text
+
+
+def test_error_never_reaches_the_server_log(agents, monkeypatch):
+    monkeypatch.setattr(main.case_store, "load", raises(ValueError(CARD)))
+    # TestClient re-raises anything the server itself would have logged with a traceback.
+    response = TestClient(main.app).get(f"{CASES}/CASE-1", headers=as_user("officer"))
+    assert response.status_code == 500
+
+
+def test_cases_are_kept_in_the_project_by_default(api, monkeypatch, tmp_path):
+    monkeypatch.delenv("CASE_DB_PATH")
+    monkeypatch.chdir(tmp_path)
+    assert main.case_store.database_path() == Path(main.__file__).parents[1] / "var/cases.db"
 
 
 def test_repeated_case_id_does_not_overwrite(api):

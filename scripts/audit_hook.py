@@ -7,7 +7,7 @@ from pathlib import Path
 
 LOG = Path(__file__).resolve().parents[1] / "logs" / "audit.jsonl"
 
-event = json.load(sys.stdin)
+event = json.load(sys.stdin.buffer)
 entry = {
     "time": datetime.now(UTC).isoformat(),
     "session": event["session_id"],

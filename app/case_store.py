@@ -8,6 +8,8 @@ from pathlib import Path
 
 from app.contracts import Decision, InvestigationResult
 
+PROJECT = Path(__file__).resolve().parents[1]
+
 
 def save(case: InvestigationResult) -> None:
     """Store a new case. Raises sqlite3.IntegrityError if the case ID already exists."""
@@ -38,9 +40,13 @@ def record_decision(case: InvestigationResult, decision: Decision) -> Investigat
     return decided if changed else None
 
 
+def database_path() -> Path:
+    return Path(os.getenv("CASE_DB_PATH") or PROJECT / "var/cases.db")
+
+
 @contextmanager
 def _connect() -> Iterator[sqlite3.Connection]:
-    path = Path(os.getenv("CASE_DB_PATH") or "var/cases.db")
+    path = database_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     db = sqlite3.connect(path, timeout=10)
     try:

@@ -1,6 +1,7 @@
 """Router tests: the real Claude and HTTP clients run against fake network transports."""
 
 import json
+import logging
 import os
 import sys
 import types
@@ -139,7 +140,19 @@ def test_thinking_block_is_skipped(net):
         (raise_connection, "APIConnectionError"),
         (lambda: claude_reply([], stop_reason="refusal"), "refusal"),
         (lambda: claude_reply([text("cut of")], stop_reason="max_tokens"), "max_tokens"),
+        (
+            lambda: claude_reply([text("cut of")], stop_reason="model_context_window_exceeded"),
+            "model_context_window_exceeded",
+        ),
         (lambda: claude_reply([]), "empty_reply"),
+        (lambda: claude_reply(None), "malformed_reply"),
+        (lambda: httpx2.Response(200, html="<html>log in</html>"), "malformed_reply"),
+        (
+            lambda: httpx2.Response(
+                200, text="{broken", headers={"content-type": "application/json"}
+            ),
+            "malformed_reply",
+        ),
     ],
 )
 def test_falls_back(net, claude, reason):
@@ -206,6 +219,25 @@ def test_failed_retry_reopens_breaker(net, clock):
     assert len(net.claude_requests) == 4
 
 
+def test_only_one_caller_retries_after_the_cooldown(clock):
+    breaker = llm_router.CircuitBreaker(clock=lambda: clock[0])
+    for _ in range(3):
+        breaker.record_outage()
+    clock[0] += 60
+    assert [breaker.allow() for _ in range(3)] == [True, False, False]
+
+
+def test_refusal_shows_claude_is_reachable(net, clock):
+    net.claude = lambda: claude_error(500)
+    for _ in range(3):
+        call_llm("system", "user")
+    clock[0] += 60
+    net.claude = lambda: claude_reply([], stop_reason="refusal")
+    call_llm("system", "user")
+    net.claude = lambda: claude_reply([text("back")])
+    assert call_llm("system", "user").provider == "claude"
+
+
 def test_success_resets_the_failure_count(net):
     for claude in (lambda: claude_error(500), lambda: claude_reply([text("ok")])):
         net.claude = claude
@@ -238,6 +270,31 @@ def test_missing_masking_code_refuses_everything(net, monkeypatch):
     assert net.claude_requests == net.ollama_requests == []
 
 
+def test_crashing_masking_code_refuses_everything(net, monkeypatch):
+    def crash(value):
+        raise ValueError(f"cannot read {value}")
+
+    monkeypatch.setattr(sys.modules["app.guardrails.pii"], "find_sensitive", crash)
+    with pytest.raises(UnmaskedDataError) as error:
+        call_llm("system", "secret case details")
+    assert "secret" not in str(error.value)
+    assert error.value.__suppress_context__
+    assert net.claude_requests == net.ollama_requests == []
+
+
+def test_prompt_too_long_for_ollama_is_refused(net):
+    net.claude = lambda: claude_error(500)
+    with pytest.raises(LLMUnavailableError, match="Ollama: prompt_too_long"):
+        call_llm("system", "x" * 30_000)
+    assert net.ollama_requests == []
+
+
+def test_debug_logging_has_no_prompt_text(net, caplog):
+    with caplog.at_level(logging.DEBUG):
+        call_llm("system", "secret case details")
+    assert "secret" not in caplog.text
+
+
 def test_reason_has_no_prompt_text(net):
     net.claude = lambda: claude_error(400, message="bad prompt: secret case details")
     assert call_llm("system", "secret case details").fallback_reason == "BadRequestError:400"
@@ -254,6 +311,8 @@ def raise_ollama_down():
         lambda: httpx.Response(404, json={"error": "model not found"}),
         lambda: httpx.Response(200, text="not json"),
         lambda: httpx.Response(200, json={"message": {"content": ""}}),
+        lambda: httpx.Response(200, json={"message": {"content": None}}),
+        lambda: httpx.Response(200, json={"message": {"content": "cut of"}, "done": False}),
         lambda: httpx.Response(
             200, json={"message": {"content": "cut of"}, "done_reason": "length"}
         ),
@@ -273,7 +332,7 @@ def test_both_down(net, ollama):
 def test_real_clients_use_planned_limits(monkeypatch):
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test")
     claude = llm_router._claude_client()
-    assert (claude.timeout, claude.max_retries) == (30.0, 1)
+    assert (claude.timeout, claude.max_retries) == (60.0, 0)
     assert llm_router._ollama_client().timeout.read == 120.0
 
 

@@ -61,6 +61,26 @@ def test_policy_server_sees_only_the_rules_folder():
     assert servers()["aml_policies"]["args"][-1].endswith("/data/aml_rules")
 
 
+def test_policy_server_ignores_wider_access():
+    # Without --confine-roots, a client can swap the rules folder for the whole project.
+    assert {"--read-only", "--confine-roots"} <= set(servers()["aml_policies"]["args"])
+
+
+def test_ledger_server_can_import_the_project():
+    assert servers()["ledger_db"]["env"]["PYTHONPATH"] == "${CLAUDE_PROJECT_DIR:-.}"
+
+
+def test_no_transactions_is_not_a_clean_result():
+    skill = (CLAUDE / "skills/aml-typology-check/SKILL.md").read_text()
+    command = (CLAUDE / "commands/investigate-txn.md").read_text()
+    assert "No transactions found" in skill
+    assert "No transactions found" in command
+
+
+def test_shell_scripts_keep_unix_line_endings():
+    assert "*.sh text eol=lf" in (REPO / ".gitattributes").read_text()
+
+
 def test_policy_server_cannot_write():
     live = CLAUDE / "settings.json"
     settings = live if live.exists() else CLAUDE / "settings.hooks-off.json"

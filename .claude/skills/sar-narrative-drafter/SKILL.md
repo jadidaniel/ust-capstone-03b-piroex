@@ -31,4 +31,6 @@ Write only from the evidence you were given. A Compliance Officer reads this dra
 
 Return one JSON object and nothing else, with the fields `who`, `what`, `when`, `where`, `why` (text) and `cited_txn_ids` (a list of every ID used).
 
-If there is no evidence, return `null`.
+If the only finding is a possible sanctions match, draft from that, say that no transaction was flagged, and leave `cited_txn_ids` empty.
+
+If there are no transactions and no sanctions matches, return `null`.
