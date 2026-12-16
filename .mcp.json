@@ -1,0 +1,19 @@
+{
+  "mcpServers": {
+    "ledger_db": {
+      "command": "${AML_PYTHON:-.venv/bin/python}",
+      "args": ["${CLAUDE_PROJECT_DIR:-.}/mcp_servers/ledger_db.py"],
+      "env": {"PYTHONPATH": "${CLAUDE_PROJECT_DIR:-.}"}
+    },
+    "aml_policies": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "@modelcontextprotocol/server-filesystem@2.4.3",
+        "--read-only",
+        "--confine-roots",
+        "${CLAUDE_PROJECT_DIR:-.}/data/aml_rules"
+      ]
+    }
+  }
+}
